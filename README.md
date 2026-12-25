@@ -112,8 +112,8 @@ cargo fmt -- --check
 cargo test
 cargo clippy --all-targets --all-features -- -D warnings
 cargo publish --dry-run --locked
-git tag -a v0.1.0 -m "Release v0.1.0"
-git push origin v0.1.0
+git tag -a v0.2.0 -m "Release v0.2.0"
+git push origin v0.2.0
 ```
 
 The `Publish crate` workflow verifies the tag, package version, and package
