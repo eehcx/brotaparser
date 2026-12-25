@@ -189,22 +189,43 @@ pub fn deserialize_blueprint_json(input: &str) -> Result<Blueprint, serde_json::
 
 pub fn render_contract_source(contract: &ArchitectureContract) -> String {
     let mut lines = vec![
-        format!("contract {} {{", contract.name),
-        format!("  language \"{}\"", contract.version.language),
+        format!("contract {} {{", render_contract_name(&contract.name)),
+        format!("  language \"{}\"", quote(&contract.version.language)),
+        format!("  schema \"{}\"", quote(&contract.version.schema)),
         format!(
             "  profile {} version \"{}\"",
-            contract.profile.name, contract.profile.version
+            contract.profile.name,
+            quote(&contract.profile.version)
         ),
         format!("  root \"{}\"", quote(&contract.root)),
     ];
 
-    let mut areas: Vec<_> = contract
-        .symbols
-        .iter()
-        .map(|symbol| symbol.name.clone())
-        .collect();
-    areas.sort();
-    lines.extend(areas.into_iter().map(|area| format!("  area {area}")));
+    for (name, value) in [
+        ("decomposition", contract.dimensions.decomposition.as_str()),
+        (
+            "internal-structure",
+            contract.dimensions.internal_structure.as_str(),
+        ),
+        (
+            "dependency-policy",
+            contract.dimensions.dependency_policy.as_str(),
+        ),
+        ("visibility", contract.dimensions.visibility.as_str()),
+    ] {
+        lines.push(format!("  dimension {name} \"{}\"", quote(value)));
+    }
+
+    lines.push("  symbols explicit".to_owned());
+    let mut symbols = contract.symbols.clone();
+    symbols.sort_by(|left, right| left.id.cmp(&right.id));
+    lines.extend(symbols.into_iter().map(|symbol| {
+        format!(
+            "  symbol \"{}\" \"{}\" \"{}\"",
+            quote(&symbol.id),
+            quote(&symbol.name),
+            quote(&symbol.kind)
+        )
+    }));
 
     let mut dependencies = contract.dependency_rules.clone();
     dependencies.sort_by(|left, right| {
@@ -235,11 +256,38 @@ pub fn render_contract_source(contract: &ArchitectureContract) -> String {
 
     let mut forbidden_paths = contract.forbidden_paths.clone().unwrap_or_default();
     forbidden_paths.sort();
+    lines.push(format!(
+        "  forbidden-paths {}",
+        if contract.forbidden_paths.is_some() {
+            "present"
+        } else {
+            "absent"
+        }
+    ));
     lines.extend(
         forbidden_paths
             .into_iter()
             .map(|pattern| format!("  forbid path \"{}\"", quote(&pattern))),
     );
+
+    lines.push("  rules explicit".to_owned());
+    let mut rules = contract.rules.clone();
+    rules.sort_by(|left, right| left.id.cmp(&right.id));
+    lines.extend(rules.into_iter().map(|rule| {
+        let sources = rule
+            .sources
+            .iter()
+            .map(|source| format!("\"{}\"", quote(source)))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            "  rule \"{}\" {} {} [{}]",
+            quote(&rule.id),
+            rule_origin_name(rule.origin),
+            verification_level_name(rule.verification),
+            sources
+        )
+    }));
 
     let mut artifacts = contract.required_artifacts.clone();
     artifacts.sort_by(|left, right| {
@@ -417,6 +465,26 @@ fn angular_blueprint(dimensions: Dimensions, feature_areas: &[String]) -> Bluepr
             });
         }
     }
+    for source in ["core", "shared"] {
+        for target in feature_areas {
+            dependencies.push(DependencyRule {
+                kind: DependencyRuleKind::Forbid,
+                source: source.to_owned(),
+                target: target.clone(),
+            });
+        }
+    }
+    for source in feature_areas
+        .iter()
+        .map(String::as_str)
+        .chain(["core", "shared"])
+    {
+        dependencies.push(DependencyRule {
+            kind: DependencyRuleKind::Forbid,
+            source: source.to_owned(),
+            target: "app".to_owned(),
+        });
+    }
     for source in feature_areas {
         for target in feature_areas {
             if source != target {
@@ -541,6 +609,43 @@ fn artifact_kind_name(kind: RequiredArtifactKind) -> &'static str {
     }
 }
 
+fn rule_origin_name(origin: RuleOrigin) -> &'static str {
+    match origin {
+        RuleOrigin::CanonicalSource => "canonical-source",
+        RuleOrigin::FrontendAdaptation => "frontend-adaptation",
+        RuleOrigin::FrameworkConvention => "framework-convention",
+        RuleOrigin::ProductDecision => "product-decision",
+    }
+}
+
+fn verification_level_name(level: VerificationLevel) -> &'static str {
+    match level {
+        VerificationLevel::Deterministic => "deterministic",
+        VerificationLevel::Heuristic => "heuristic",
+        VerificationLevel::HumanReview => "human-review",
+    }
+}
+
+fn render_contract_name(name: &str) -> String {
+    if is_identifier(name) {
+        name.to_owned()
+    } else {
+        format!("\"{}\"", quote(name))
+    }
+}
+
+fn is_identifier(value: &str) -> bool {
+    let mut characters = value.chars();
+    let Some(first) = characters.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && characters.all(|character| {
+            character.is_ascii_alphanumeric() || character == '_' || character == '-'
+        })
+}
+
 fn quote(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    let serialized = serde_json::to_string(value).expect("serializing a string is infallible");
+    serialized[1..serialized.len() - 1].to_owned()
 }

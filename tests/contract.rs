@@ -44,6 +44,113 @@ fn parses_the_canonical_contract_syntax() {
 }
 
 #[test]
+fn parses_typed_contract_metadata_declarations() {
+    let source = r#"
+contract metadata-test {
+  language "0.1"
+  profile angular version "0.1"
+  root "src"
+  schema "architecture-contract@0.1"
+  dimension decomposition "feature-areas"
+  symbols explicit
+  symbol "area:orders" "orders" "feature-area"
+  forbidden-paths present
+  rules explicit
+  rule "contract.declarations.unique" canonical-source deterministic ["contract-source"]
+}
+"#;
+
+    let document = parse(source).expect("metadata declarations should parse");
+
+    assert_eq!(
+        document.metadata.schemas[0].value,
+        "architecture-contract@0.1"
+    );
+    assert_eq!(document.metadata.dimensions[0].name, "decomposition");
+    assert_eq!(document.metadata.dimensions[0].value, "feature-areas");
+    assert!(document.metadata.symbols_explicit);
+    assert_eq!(document.metadata.symbols[0].id, "area:orders");
+    assert_eq!(document.metadata.symbols[0].name, "orders");
+    assert_eq!(document.metadata.symbols[0].kind, "feature-area");
+    assert_eq!(document.metadata.forbidden_paths_present, Some(true));
+    assert!(document.metadata.rules_explicit);
+    assert_eq!(
+        document.metadata.rules[0].id,
+        "contract.declarations.unique"
+    );
+    assert_eq!(document.metadata.rules[0].origin, "canonical-source");
+    assert_eq!(document.metadata.rules[0].verification, "deterministic");
+    assert_eq!(document.metadata.rules[0].sources, ["contract-source"]);
+}
+
+#[test]
+fn compiles_typed_contract_metadata() {
+    let source = r#"
+contract metadata-compile {
+  language "0.1"
+  profile angular version "0.1"
+  root "src"
+  schema "custom-contract@1"
+  dimension decomposition "bounded-contexts"
+  dimension internal-structure "ports-and-adapters"
+  dimension dependency-policy "allowlist"
+  dimension visibility "public-api"
+  symbols explicit
+  symbol "feature:orders" "orders" "bounded-context"
+  forbidden-paths present
+  rules explicit
+  rule "policy.orders" product-decision human-review ["ADR-1", "team-policy"]
+}
+"#;
+
+    let contract = compile_source(source).expect("metadata source should compile");
+
+    assert_eq!(contract.version.schema, "custom-contract@1");
+    assert_eq!(contract.dimensions.decomposition, "bounded-contexts");
+    assert_eq!(contract.dimensions.internal_structure, "ports-and-adapters");
+    assert_eq!(contract.dimensions.dependency_policy, "allowlist");
+    assert_eq!(contract.dimensions.visibility, "public-api");
+    assert_eq!(contract.symbols.len(), 1);
+    assert_eq!(contract.symbols[0].id, "feature:orders");
+    assert_eq!(contract.symbols[0].name, "orders");
+    assert_eq!(contract.symbols[0].kind, "bounded-context");
+    assert_eq!(contract.forbidden_paths, Some(Vec::new()));
+    assert_eq!(contract.rules.len(), 1);
+    assert_eq!(contract.rules[0].id, "policy.orders");
+    assert_eq!(
+        contract.rules[0].origin,
+        brotaparser::RuleOrigin::ProductDecision
+    );
+    assert_eq!(contract.rules[0].sources, ["ADR-1", "team-policy"]);
+    assert_eq!(
+        contract.rules[0].verification,
+        brotaparser::VerificationLevel::HumanReview
+    );
+}
+
+#[test]
+fn rejects_forbidden_paths_marked_absent_when_declared() {
+    let source = r#"
+contract invalid-metadata {
+  language "0.1"
+  profile angular version "0.1"
+  root "src"
+  forbid path "src/private"
+  forbidden-paths absent
+}
+"#;
+
+    let error = compile_source(source).expect_err("contradictory metadata should be rejected");
+
+    assert!(
+        error
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.code == "BRT-CON-003")
+    );
+}
+
+#[test]
 fn malformed_syntax_returns_a_stable_syntax_diagnostic() {
     let error = parse("contract admin-panel { language \"0.1\"").expect_err("source is malformed");
 
@@ -310,6 +417,7 @@ fn external_spans_do_not_panic_the_public_compiler() {
         paths: Vec::new(),
         forbidden_paths: Vec::new(),
         required_artifacts: Vec::new(),
+        metadata: brotaparser::ContractMetadata::default(),
     };
 
     let result = compile(&document, "é");
@@ -587,6 +695,50 @@ fn renders_a_derived_contract_that_can_be_parsed_again() {
 }
 
 #[test]
+fn renders_and_round_trips_explicit_contract_metadata() {
+    let source = r#"
+contract render-metadata {
+  language "0.1"
+  profile angular version "0.1"
+  root "src"
+  schema "custom-contract@1"
+  dimension decomposition "bounded-contexts"
+  dimension internal-structure "ports-and-adapters"
+  dimension dependency-policy "allowlist"
+  dimension visibility "public-api"
+  symbols explicit
+  symbol "feature:orders" "orders" "bounded-context"
+  forbidden-paths present
+  rules explicit
+  rule "policy.orders" product-decision human-review ["ADR-1", "team-policy"]
+}
+"#;
+    let contract = compile_source(source).expect("source metadata should compile");
+
+    let rendered = render_contract_source(&contract);
+    let round_tripped = compile_source(&rendered).expect("rendered metadata should compile");
+
+    assert_eq!(round_tripped, contract);
+}
+
+#[test]
+fn round_trips_contract_names_and_fields_with_escaped_unicode_strings() {
+    let blueprint = resolve_blueprint("angular", "0.1").expect("Angular blueprint should resolve");
+    let mut generated = derive_contract(&blueprint, "admin-panel");
+    generated.name = "admin \"panel\" \\ 世界".to_owned();
+    generated.dimensions.decomposition = "domain \"driven\" \\ café".to_owned();
+    let source = render_contract_source(&generated);
+
+    let compiled = compile_source(&source).unwrap_or_else(|error| {
+        panic!("escaped generated source did not compile:\n{source}\n{error:?}")
+    });
+    let mut expected = generated;
+    expected.derived_from = None;
+
+    assert_eq!(compiled, expected);
+}
+
+#[test]
 fn normalizes_snapshot_collections_deterministically() {
     let mut snapshot = ProjectSnapshot::new("src");
     snapshot.files = vec![
@@ -664,4 +816,191 @@ fn reads_public_blueprint_snapshot_and_diagnostic_fixtures() {
         "architecture-blueprint@0.1"
     );
     assert_eq!(diagnostic[0]["code"], "BRT-CONF-003");
+}
+
+#[test]
+fn emits_deterministic_dependency_forbids_for_the_angular_baseline() {
+    let areas = ["users".to_owned(), "orders".to_owned()];
+    let blueprint = resolve_blueprint_with_areas("angular", "0.1", &areas)
+        .expect("Angular blueprint should resolve for project feature areas");
+    let reversed =
+        resolve_blueprint_with_areas("angular", "0.1", &["orders".to_owned(), "users".to_owned()])
+            .expect("Angular blueprint should resolve for reversed feature areas");
+    let forbidden_pairs: Vec<_> = blueprint
+        .dependency_rules
+        .iter()
+        .filter(|rule| rule.kind == DependencyRuleKind::Forbid)
+        .map(|rule| (rule.source.as_str(), rule.target.as_str()))
+        .collect();
+
+    assert_eq!(
+        forbidden_pairs,
+        vec![
+            ("core", "app"),
+            ("core", "orders"),
+            ("core", "users"),
+            ("orders", "app"),
+            ("orders", "users"),
+            ("shared", "app"),
+            ("shared", "orders"),
+            ("shared", "users"),
+            ("users", "app"),
+            ("users", "orders"),
+        ]
+    );
+    assert_eq!(blueprint.dependency_rules, reversed.dependency_rules);
+
+    let contract = derive_contract(&blueprint, "admin-panel");
+    assert_eq!(
+        contract.dimensions.dependency_policy,
+        "framework-unspecified"
+    );
+}
+
+#[test]
+fn keeps_allowed_angular_edges_open_and_does_not_require_allow_rules() {
+    let blueprint = resolve_blueprint_with_areas("angular", "0.1", &["users".to_owned()])
+        .expect("Angular blueprint should resolve for project feature areas");
+    let mut contract = derive_contract(&blueprint, "admin-panel");
+    let mut snapshot = ProjectSnapshot::new("src");
+    snapshot.blueprint = contract.derived_from.clone();
+    for (source, target) in [
+        ("core", "shared"),
+        ("shared", "core"),
+        ("users", "core"),
+        ("users", "shared"),
+        ("app", "users"),
+    ] {
+        snapshot.imports.push(
+            ImportFact::observed(
+                format!("src/app/{source}/source.ts"),
+                format!("src/app/{target}/target.ts"),
+            )
+            .with_areas(source, target),
+        );
+    }
+
+    let diagnostics = diagnose(&contract, &snapshot);
+
+    assert!(!diagnostics.has_code(DiagnosticCode::ConformanceDependency));
+
+    contract.dependency_rules.retain(|rule| {
+        !(rule.kind == DependencyRuleKind::Allow
+            && rule.source == "users"
+            && rule.target == "shared")
+    });
+    let mut snapshot_without_allow = ProjectSnapshot::new("src");
+    snapshot_without_allow.blueprint = contract.derived_from.clone();
+    snapshot_without_allow.imports.push(
+        ImportFact::observed("src/app/users/users.ts", "src/app/shared/shared.ts")
+            .with_areas("users", "shared"),
+    );
+
+    let diagnostics_without_allow = diagnose(&contract, &snapshot_without_allow);
+
+    assert!(!diagnostics_without_allow.has_code(DiagnosticCode::ConformanceDependency));
+}
+
+#[test]
+fn forbidden_dependency_diagnostics_identify_the_rule_and_suggest_a_fix() {
+    let blueprint =
+        resolve_blueprint_with_areas("angular", "0.1", &["users".to_owned(), "orders".to_owned()])
+            .expect("Angular blueprint should resolve for project feature areas");
+    let contract = derive_contract(&blueprint, "admin-panel");
+    let mut snapshot = ProjectSnapshot::new("src");
+    snapshot.blueprint = contract.derived_from.clone();
+    snapshot.imports.extend([
+        ImportFact::observed("src/app/users/users.ts", "src/app/app.config.ts")
+            .with_areas("users", "app"),
+        ImportFact::observed("src/app/core/services.ts", "src/app/users/users.ts")
+            .with_areas("core", "users"),
+        ImportFact::observed("src/app/users/users.ts", "src/app/orders/orders.ts")
+            .with_areas("users", "orders"),
+    ]);
+
+    let diagnostics = diagnose(&contract, &snapshot);
+    let dependency_diagnostics: Vec<_> = diagnostics
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == DiagnosticCode::ConformanceDependency.as_str())
+        .collect();
+
+    assert_eq!(dependency_diagnostics.len(), 3);
+    let app_violation = dependency_diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.context.as_deref() == Some("src/app/users/users.ts"))
+        .expect("users-to-app violation should retain its source context");
+    assert!(app_violation.message.contains("R-DEP-2"));
+    assert!(
+        app_violation
+            .message
+            .contains("move shared logic to `shared`")
+    );
+    assert!(
+        app_violation
+            .message
+            .contains("depend on `users` through `src/app/users/index.ts`")
+    );
+
+    let core_violation = dependency_diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.message.contains("core -> users"))
+        .expect("core-to-feature violation should be reported");
+    assert!(core_violation.message.contains("R-DEP-1"));
+    assert!(
+        core_violation
+            .message
+            .contains("move feature-specific logic into `users`")
+    );
+
+    let feature_violation = dependency_diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.message.contains("users -> orders"))
+        .expect("feature-to-feature violation should be reported");
+    assert!(feature_violation.message.contains("R-DEP-3"));
+    assert!(
+        feature_violation
+            .message
+            .contains("`src/app/orders/index.ts`")
+    );
+    assert!(feature_violation.message.contains("`through` exception"));
+}
+
+#[test]
+fn feature_dependency_exception_requires_the_declared_through_channel() {
+    let blueprint =
+        resolve_blueprint_with_areas("angular", "0.1", &["users".to_owned(), "orders".to_owned()])
+            .expect("Angular blueprint should resolve for project feature areas");
+    let mut contract = derive_contract(&blueprint, "admin-panel");
+    contract.exceptions.push(brotaparser::ExceptionRule {
+        kind: DependencyRuleKind::Allow,
+        source: "users".to_owned(),
+        target: "orders".to_owned(),
+        through: "public-api".to_owned(),
+        reason: "Users consume the orders public API".to_owned(),
+    });
+
+    let mut public_import =
+        ImportFact::observed("src/app/users/users.ts", "src/app/orders/index.ts")
+            .with_areas("users", "orders");
+    public_import.through = Some("public-api".to_owned());
+    let mut public_snapshot = ProjectSnapshot::new("src");
+    public_snapshot.blueprint = contract.derived_from.clone();
+    public_snapshot.imports.push(public_import);
+
+    let public_diagnostics = diagnose(&contract, &public_snapshot);
+
+    assert!(!public_diagnostics.has_code(DiagnosticCode::ConformanceDependency));
+
+    let mut private_import =
+        ImportFact::observed("src/app/users/users.ts", "src/app/orders/orders.ts")
+            .with_areas("users", "orders");
+    private_import.through = Some("private".to_owned());
+    let mut private_snapshot = ProjectSnapshot::new("src");
+    private_snapshot.blueprint = contract.derived_from.clone();
+    private_snapshot.imports.push(private_import);
+
+    let private_diagnostics = diagnose(&contract, &private_snapshot);
+
+    assert!(private_diagnostics.has_code(DiagnosticCode::ConformanceDependency));
 }
